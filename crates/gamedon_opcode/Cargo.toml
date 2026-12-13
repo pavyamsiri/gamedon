@@ -8,3 +8,6 @@ owo-colors = { workspace = true }
 tracing = { workspace = true }
 
 gamedon_bits = { workspace = true }
+
+[lints]
+workspace = true

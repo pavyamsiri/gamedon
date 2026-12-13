@@ -1,9 +1,12 @@
+/// Text renderer.
+mod text_renderer;
 /// A wrapper over wgpu textures.
 mod texture;
 /// Vertex data.
 mod vertex;
 
 use crate::{
+    text_renderer::TextRenderer,
     texture::TextureHandle,
     vertex::{INDICES, VERTICES, Vertex},
 };
@@ -13,27 +16,6 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt as _;
 use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop, keyboard::KeyCode, window};
 use zerocopy::IntoBytes;
-
-/// A wrapper over wgpu surface errors.
-#[derive(Debug, Clone, Copy)]
-pub enum SurfaceError {
-    /// The surface is either outdated or the swapchain has been lost.
-    /// Can be recovered from by recreating the surface.
-    SurfaceNeedsRecreation,
-    /// Other errors that can occur but are not expected to be recoverable.
-    Unrecoverable,
-}
-
-impl From<wgpu::SurfaceError> for SurfaceError {
-    fn from(value: wgpu::SurfaceError) -> Self {
-        match value {
-            wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost => {
-                SurfaceError::SurfaceNeedsRecreation
-            }
-            _ => SurfaceError::Unrecoverable,
-        }
-    }
-}
 
 /// The graphics state.
 pub struct GraphicsState {
@@ -59,13 +41,10 @@ pub struct GraphicsState {
     render_pipeline: wgpu::RenderPipeline,
     /// The render texture.
     diffuse_texture: TextureHandle,
+    /// Whether the main quad displays the font atlas.
+    show_font_atlas: bool,
 
-    font_system: glyphon::FontSystem,
-    swash_cache: glyphon::SwashCache,
-    viewport: glyphon::Viewport,
-    atlas: glyphon::TextAtlas,
-    text_renderer: glyphon::TextRenderer,
-    text_buffer: glyphon::Buffer,
+    text_renderer: TextRenderer,
 
     /// The window.
     pub window: Arc<window::Window>,
@@ -76,11 +55,13 @@ impl GraphicsState {
     pub async fn new(window: Arc<window::Window>) -> eyre::Result<Self> {
         let size = window.inner_size();
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            display: None,
         });
-
         let surface = instance.create_surface(window.clone())?;
 
         let adapter = instance
@@ -88,6 +69,7 @@ impl GraphicsState {
                 power_preference: wgpu::PowerPreference::default(),
                 force_fallback_adapter: false,
                 compatible_surface: Some(&surface),
+                apply_limit_buckets: true,
             })
             .await?;
 
@@ -99,6 +81,9 @@ impl GraphicsState {
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: wgpu::Trace::Off,
+                default_queue: wgpu::wgt::QueueDescriptor {
+                    label: Some("gamedon_default_queue"),
+                },
             })
             .await?;
 
@@ -106,7 +91,7 @@ impl GraphicsState {
         let surface_format = surface_caps
             .formats
             .iter()
-            .find(|format| format.is_srgb())
+            .find(|format| format.has_srgb_suffix())
             .copied()
             .unwrap_or(surface_caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
@@ -118,6 +103,7 @@ impl GraphicsState {
             desired_maximum_frame_latency: 2,
             alpha_mode: surface_caps.alpha_modes[0],
             view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
         };
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -176,7 +162,7 @@ impl GraphicsState {
         let render_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("gamedon_render_pipeline_layout"),
-                bind_group_layouts: &[&texture_bind_group_layout],
+                bind_group_layouts: &[Some(&texture_bind_group_layout)],
                 immediate_size: 0,
             });
         let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -186,7 +172,7 @@ impl GraphicsState {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Vertex::desc()],
+                buffers: &[Some(Vertex::desc())],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -216,41 +202,13 @@ impl GraphicsState {
             cache: None,
             multiview_mask: None,
         });
-
-        // Set up text renderer
-        let mut font_system = glyphon::FontSystem::new_with_fonts(iter::once(
-            glyphon::fontdb::Source::Binary(Arc::new(include_bytes!("fonts/boldpixels.ttf"))),
-        ));
-        let swash_cache = glyphon::SwashCache::new();
-        let cache = glyphon::Cache::new(&device);
-        let viewport = glyphon::Viewport::new(&device, &cache);
-        let mut atlas = glyphon::TextAtlas::new(&device, &queue, &cache, surface_format);
-        let text_renderer = glyphon::TextRenderer::new(
-            &mut atlas,
+        let text_renderer = TextRenderer::new(
             &device,
-            wgpu::MultisampleState::default(),
-            None,
+            &texture_bind_group_layout,
+            &shader,
+            &render_pipeline_layout,
+            &config,
         );
-        let mut text_buffer =
-            glyphon::Buffer::new(&mut font_system, glyphon::Metrics::new(30.0, 42.0));
-        let scale_factor: f64 = 1.0;
-
-        let physical_width = (f64::from(size.width) * scale_factor) as f32;
-        let physical_height = (f64::from(size.height) * scale_factor) as f32;
-
-        text_buffer.set_size(
-            &mut font_system,
-            Some(physical_width),
-            Some(physical_height),
-        );
-        text_buffer.set_text(
-            &mut font_system,
-            "NOT SET",
-            &glyphon::Attrs::new().family(glyphon::Family::Name("BoldPixels")),
-            glyphon::Shaping::Basic,
-            None,
-        );
-        text_buffer.shape_until_scroll(&mut font_system, false);
 
         Ok(Self {
             window,
@@ -266,12 +224,8 @@ impl GraphicsState {
                 .expect("number of vertices will never exceed u32."),
             diffuse_bind_group,
             diffuse_texture,
-            font_system,
-            swash_cache,
-            viewport,
-            atlas,
+            show_font_atlas: false,
             text_renderer,
-            text_buffer,
         })
     }
 
@@ -286,26 +240,29 @@ impl GraphicsState {
     }
 
     /// Handle key presses.
-    pub fn handle_key(&self, event_loop: &ActiveEventLoop, code: KeyCode, is_pressed: bool) {
+    pub fn handle_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, is_pressed: bool) {
         if let (KeyCode::Escape, true) = (code, is_pressed) {
             event_loop.exit();
         }
+
+        if let (KeyCode::KeyD, true) = (code, is_pressed) {
+            self.debug_text_system();
+        }
+
+        if let (KeyCode::KeyC, true) = (code, is_pressed) {
+            self.show_font_atlas = !self.show_font_atlas;
+            self.window.request_redraw();
+        }
+    }
+
+    pub fn debug_text_system(&mut self) {
+        self.text_renderer.debug_info();
     }
 
     /// Update text.
     pub fn update_text(&mut self, text: &str) {
-        self.text_buffer.set_text(
-            &mut self.font_system,
-            text,
-            &glyphon::Attrs::new()
-                .family(glyphon::Family::Name("BoldPixels"))
-                .weight(glyphon::Weight(700))
-                .color(glyphon::Color::rgb(255, 120, 0)),
-            glyphon::Shaping::Basic,
-            None,
-        );
-        self.text_buffer
-            .shape_until_scroll(&mut self.font_system, false);
+        self.text_renderer
+            .update_text(&self.device, &self.queue, text, 32.0, 8.0, &self.config);
     }
 
     /// Update the frame buffer.
@@ -333,47 +290,31 @@ impl GraphicsState {
     }
 
     /// Render a frame.
-    pub fn render(&mut self) -> Result<(), SurfaceError> {
+    pub fn render(&mut self) -> color_eyre::Result<()> {
         self.window.request_redraw();
 
         if !self.is_surface_configured {
             return Ok(());
         }
 
-        self.viewport.update(
-            &self.queue,
-            glyphon::Resolution {
-                width: self.config.width,
-                height: self.config.height,
-            },
-        );
+        let output = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(surface_texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => surface_texture,
+            // Skip render
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                return Err(eyre::eyre!("Lost device"));
+            }
+        };
 
-        self.text_renderer
-            .prepare(
-                &self.device,
-                &self.queue,
-                &mut self.font_system,
-                &mut self.atlas,
-                &self.viewport,
-                [glyphon::TextArea {
-                    buffer: &self.text_buffer,
-                    left: 10.0,
-                    top: 10.0,
-                    scale: 1.0,
-                    bounds: glyphon::TextBounds {
-                        left: 0,
-                        top: 0,
-                        right: 600,
-                        bottom: 160,
-                    },
-                    default_color: glyphon::Color::rgb(255, 255, 255),
-                    custom_glyphs: &[],
-                }],
-                &mut self.swash_cache,
-            )
-            .unwrap();
-
-        let output = self.surface.get_current_texture()?;
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -407,19 +348,21 @@ impl GraphicsState {
                 multiview_mask: None,
             });
             render_pass.set_pipeline(&self.render_pipeline);
-            render_pass.set_bind_group(0, &self.diffuse_bind_group, &[]);
+            let quad_bind_group = if self.show_font_atlas {
+                &self.text_renderer.bind_group
+            } else {
+                &self.diffuse_bind_group
+            };
+            render_pass.set_bind_group(0, quad_bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             render_pass.draw_indexed(0..self.num_indices, 0, 0..1);
 
-            self.text_renderer
-                .render(&self.atlas, &self.viewport, &mut render_pass)
-                .unwrap();
+            self.text_renderer.render(&mut render_pass);
         }
 
         self.queue.submit(iter::once(encoder.finish()));
-        output.present();
-        self.atlas.trim();
+        self.queue.present(output);
 
         Ok(())
     }

@@ -1,4 +1,4 @@
-use gamedon_graphics::{GraphicsState, SurfaceError};
+use gamedon_graphics::GraphicsState;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use winit::event_loop;
@@ -6,12 +6,13 @@ use winit::{
     application::ApplicationHandler,
     event::{KeyEvent, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
-    keyboard::PhysicalKey,
+    keyboard::{KeyCode, PhysicalKey},
     window,
 };
 
 static RED_DATA: OnceLock<[u8; 1024]> = OnceLock::new();
 static GREEN_DATA: OnceLock<[u8; 1024]> = OnceLock::new();
+const FRAMES_PER_COLOR: usize = 60;
 
 /// A graphics app.
 struct App {
@@ -67,7 +68,7 @@ impl ApplicationHandler<GraphicsState> for App {
                 tracing::trace!("Frame time = {}ms", frame_duration.as_millis());
 
                 self.counter += 1;
-                let data = if (self.counter / 600).is_multiple_of(2) {
+                let data = if (self.counter / FRAMES_PER_COLOR).is_multiple_of(2) {
                     RED_DATA.get_or_init(|| {
                         let mut data = [0u8; 1024];
                         for row in 0..16 {
@@ -97,14 +98,11 @@ impl ApplicationHandler<GraphicsState> for App {
                     })
                 };
                 state.update_framebuffer(data, 16, 16);
-                state.update_text(&format!("Frame time: {}ms", frame_duration.as_micros()));
+                let frame_time_ms = frame_duration.as_secs_f64() * 1_000.0;
+                state.update_text(&format!("Frame time: {frame_time_ms:.3}ms"));
                 match state.render() {
                     Ok(()) => {}
-                    Err(SurfaceError::SurfaceNeedsRecreation) => {
-                        let size = state.get_inner_size();
-                        state.resize(size.width, size.height);
-                    }
-                    Err(SurfaceError::Unrecoverable) => {
+                    Err(_) => {
                         tracing::error!("Surface errored out!");
                     }
                 }
@@ -114,10 +112,13 @@ impl ApplicationHandler<GraphicsState> for App {
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
                         state: key_state,
+                        repeat,
                         ..
                     },
                 ..
-            } => state.handle_key(event_loop, code, key_state.is_pressed()),
+            } if code != KeyCode::KeyC || !repeat => {
+                state.handle_key(event_loop, code, key_state.is_pressed());
+            }
             _ => {}
         }
     }

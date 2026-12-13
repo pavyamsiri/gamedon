@@ -32,3 +32,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return textureSample(t_diffuse, s_diffuse, in.tex_coords);
 }
 
+@fragment
+fn fs_text(in: VertexOutput) -> @location(0) vec4<f32> {
+    let coverage = textureSample(t_diffuse, s_diffuse, in.tex_coords).r;
+    return vec4<f32>(1.0, 0.188, 0.0, coverage);
+}

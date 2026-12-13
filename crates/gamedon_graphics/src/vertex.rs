@@ -40,6 +40,10 @@ pub(crate) struct Vertex {
 }
 
 impl Vertex {
+    pub(crate) const fn new(position: [f32; 3], uv: [f32; 2]) -> Self {
+        Self { position, uv }
+    }
+
     const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
         wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2];
 
